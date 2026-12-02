@@ -1,7 +1,6 @@
 ---
 title: "Lockstep Co-Simulation for Debugging CPUs"
 updated: 2026-12-02
-draft: true
 ---
 
 [TOC]
@@ -48,7 +47,7 @@ The exact same harness actually generalizes cleanly to cached, superscalar, and 
 
 ---
 
-## 3. What to Compare—and How to Triage Divergences
+## 3. What to Compare, and How to Triage Divergences
 
 After stepping the reference CPU for each committed instruction or delivered interrupt/exception, compare:
 

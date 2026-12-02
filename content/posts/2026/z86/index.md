@@ -1,18 +1,18 @@
 ---
 title: "Building z86: Lessons from Implementing an Out-of-Order x86 CPU on FPGA"
-date: 2026-12-02T20:00:00+08:00
-draft: true
+date: 2026-12-02T19:41:20+08:00
+draft: false
 sidebar: false
 comment: true
 author: nand2mario
 tags: [x86, P6, Pentium Pro, out-of-order, FPGA, SystemVerilog, z86]
 ---
 
-My previous x86 cores - `z386` and `z486` - were built primarily for retro gaming on FPGA. [`z86`](https://github.com/nand2mario/z86) and its companion PC platform [`z86_pc`](https://github.com/nand2mario/z86_pc) are a bit different. They certainly serve 1990s PC preservation (running DOOM at `85 FPS`, Quake at `35 FPS`, and booting Windows 95, 98 SE, and NT 4.0 on live hardware), but they also aim to fill a gap: **there has never been an open-source superscalar out-of-order x86 CPU core**, even though out-of-order x86 processors became mainstream more than 30 years ago and still dominate modern PCs. Universities teach [Tomasulo's algorithm](https://en.wikipedia.org/wiki/Tomasulo%27s_algorithm), register renaming, and reorder buffers out of textbooks without real x86 RTL to inspect or modify, and open-source FPGA/ASIC CPU work has focused almost entirely on RISC-V. My hope is that an Apache-2.0, Linux-booting out-of-order IA-32 implementation can serve both as a teaching artifact and as a practical foundation for future open-source FPGA or chip projects.
+My previous x86 cores, `z386` and `z486`, were built primarily for retro gaming on FPGA. [`z86`](https://github.com/nand2mario/z86) and its companion PC platform [`z86_pc`](https://github.com/nand2mario/z86_pc) are a bit different. They certainly serve 1990s PC preservation (running DOOM at `85 FPS`, Quake at `35 FPS`, and booting Windows 95, 98 SE, and NT 4.0 on live hardware), but they also aim to fill a gap: **there has never been an open-source superscalar out-of-order x86 CPU core**, even though out-of-order x86 processors became mainstream more than 30 years ago and still dominate modern PCs. Universities teach [Tomasulo's algorithm](https://en.wikipedia.org/wiki/Tomasulo%27s_algorithm), register renaming, and reorder buffers out of textbooks without real x86 RTL to inspect or modify, and open-source FPGA/ASIC CPU work has focused almost entirely on RISC-V. My hope is that an Apache-2.0, Linux-booting out-of-order IA-32 implementation can serve both as a teaching artifact and as a practical foundation for future open-source FPGA or chip projects.
 
-The project started in June 2026, when I began collecting Intel P6 materials (the Intel IA-32 Software Developer's Manuals, Shen & Lipasti's *Modern Processor Design*, Intel AP-526, P6 patents, and community microcode notes). After releasing `z486` in August, a vintage Dell OptiPlex GXpro (Pentium Pro stepping `0619`) arrived on my desk in early September. Over the next three months, the project grew into a dual-board `v0.1` release targeting both the Xilinx ZCU104 (`FULL`, `183.6k` LUTs) and the $250 Kria KV260 (`LITE`, `94.5k` LUTs), closing `> 100 MHz` worst-case timing.
+The project started in June 2026, when I began collecting Intel P6 materials (the Intel IA-32 Software Developer's Manuals, Shen & Lipasti's *Modern Processor Design*, P6 patents, and community microcode notes). After releasing `z486` in August, a vintage Dell OptiPlex GXpro (Pentium Pro stepping `0619`) arrived on my desk in early September. Over the next three months, the project grew into a dual-board `v0.1` release targeting both the Xilinx ZCU104 and the $250 Kria KV260.
 
-This post discusses the architectural mechanisms, engineering challenges, and lessons from taking an out-of-order x86 CPU from blank slate to booting MS-DOS, Windows 95/98/NT 4.0, and 32-bit `i686` Linux 6.18 on real silicon.
+This post discusses the architectural mechanisms, engineering challenges, and lessons from taking an out-of-order x86 CPU from blank slate to booting MS-DOS, Windows 95/98/NT 4.0, and 32-bit Linux on FPGA.
 
 <!--more-->
 
@@ -142,7 +142,7 @@ When `z86` first booted Quake on ZCU104, it was only running at **`~65%` of the 
 
 ---
 
-## 5. RTL: From Real Mode to Protected Mode, Paging, VM86, and FPGA Closure
+## 5. RTL: From Real Mode to Protected Mode, Paging, and VM86
 
 Just like `z386` and `z486`, the RTL was brought up incrementally along the natural x86 complexity ladder:
 
@@ -167,7 +167,7 @@ The co-simulation harness lives in the `z86_pc` repository. The general idea is 
 
 Every divergence is triaged against the Intel IA-32 SDMs and live Pentium Pro behavior into three buckets: a real `z86` RTL/microcode bug, a real 86Box emulator bug (patched cleanly in `sim/cosim_patch.py`—we actually caught missing `CMOV` read-before-select faults, `CMPXCHG` mismatch writebacks, `LAR`/`LSL` descriptor rules, and P6 `DR6`/`DR7`/`LMSW` masks in 86Box), or an architecturally undefined/P6-specific bit.
 
-### 6.2 Where `--cosim` Hits a Wall: Adding the Hardware Debugger (`z86-dbg`)
+### 6.2 Adding the Hardware Debugger
 
 As good as `--cosim` is, **Verilator runs at tens of kHz**—more than a thousand times slower than a `100–150 MHz` FPGA. When we moved on to **32-bit `i686` Linux 6.18**, **Windows 98 SE**, and **Windows NT 4.0 Workstation**, we ran into bugs that only manifested 30–60 seconds into a live boot on 64–128 MiB of RAM, or under live IRQ/VGA timing. Waiting hours in Verilator to reach them was painful.
 
@@ -202,7 +202,7 @@ All FPGA numbers below are measured on **ZCU104** (`Z86_PROFILE_FULL`) and **Kri
 
 Both bitstreams also run stably at **`150 MHz`** at room temperature via `z86-run --clock 150`. Real-hardware DOS reference medians are from *Phil's Ultimate VGA Benchmark Database*; Linux benchmarks were compiled with GCC 14.3 (`-O2 -march=pentiumpro -mfpmath=387 -mno-mmx -mno-sse`) and executed live under 32-bit `i686` Linux `6.18.54-z86` (`128 MiB` RAM).
 
-### 7.2 Performance vs. Historical x86 CPUs & `i686` Linux 6.18
+### 7.2 Performance vs. Historical x86 CPUs & Linux
 
 At `150 MHz`, **`z86` `LITE` on the `$250` KV260 sits between a Pentium 100 and a Pentium 133**, while **`z86` `FULL` on ZCU104 runs close to a Pentium Pro 200** (matching or beating it on VGA-heavy 3DBench, PC Player, and DOOM, while Quake reflects pure CPU + x87 throughput):
 
