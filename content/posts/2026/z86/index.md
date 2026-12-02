@@ -12,7 +12,7 @@ My previous x86 cores, `z386` and `z486`, were built primarily for retro gaming 
 
 The project started in June 2026, when I began collecting Intel P6 materials (the Intel IA-32 Software Developer's Manuals, Shen & Lipasti's *Modern Processor Design*, P6 patents, and community microcode notes). After releasing `z486` in August, a vintage Dell OptiPlex GXpro (Pentium Pro stepping `0619`) arrived on my desk in early September. Over the next three months, the project grew into a dual-board `v0.1` release targeting both the Xilinx ZCU104 and the $250 Kria KV260.
 
-This post discusses the architectural mechanisms, engineering challenges, and lessons from taking an out-of-order x86 CPU from blank slate to booting MS-DOS, Windows 95/98/NT 4.0, and 32-bit Linux on FPGA.
+This post discusses the architectural mechanisms, engineering challenges, and lessons from taking an out-of-order x86 CPU from a blank slate to booting MS-DOS, Windows 95/98/NT 4.0, and 32-bit Linux on FPGA.
 
 <!--more-->
 
@@ -32,44 +32,84 @@ This post discusses the architectural mechanisms, engineering challenges, and le
 
 Moving from `z486` to `z86` is not a matter of widening a pipeline or adding a few more ALUs. In-order and out-of-order processors are fundamentally different machines.
 
-* **`z486` is a classic 5-stage in-order pipeline.** Every instruction marches lockstep from fetch to writeback. When a load misses L1 cache or a multi-cycle x87 divide starts, the entire pipeline simply stalls until the result returns. Control is centralized, state is small, and there is no speculative architectural state to unwind.
-* **A P6-class CPU is a 14-stage out-of-order machine composed of three loosely coupled pipelines** joined by queues and buses: an **in-order front end** (fetch, variable-length decode into `µop`s, register rename, and resource allocation), an **out-of-order execution core** (reservation station wakeup/select, multi-port dispatch, and dataflow writeback), and an **in-order retirement engine** (reorder buffer commit, fault/branch recovery, and senior store release).
+* **`z486` is a classic 5-stage in-order pipeline.** Every instruction marches in lockstep from fetch to writeback. When a load misses L1 cache or a multi-cycle x87 divide starts, the entire pipeline simply stalls until the result returns. Control is centralized, state is small, and there is no speculative architectural state to unwind.
+* **A P6-class CPU is a 14-stage out-of-order machine composed of three loosely coupled pipelines** joined by queues and buses: an **in-order front end** (fetch, variable-length decode into `µop`s, register rename, and resource allocation), an **out-of-order execution core** (reservation station wakeup/select, multi-port dispatch, and dataflow writeback), and an **in-order retirement engine** (reorder buffer commit, fault/branch recovery, and committing stores to memory).
 
 Dynamic scheduling buys huge real-world performance—especially on x86, where compilers only have eight integer GPRs and memory latency dominates.
 
-| Dimension | `z486`  | `z86` *(Full profile)* |
+### Why Out-of-Order? ILP and Register Renaming
+
+First, a short refresher on how out-of-order execution works. At its core, OOO exists to exploit **instruction-level parallelism (ILP)**—finding independent work in a sequential instruction stream and running it while earlier instructions are stuck waiting on memory or slow arithmetic.
+
+Consider a short, everyday x86 sequence made of two completely independent computations (Chain A and Chain B). Because x86 only gives the compiler eight general-purpose registers, the compiler naturally reuses `EAX` for both:
+
+```asm
+; Chain A — starts with a cache miss
+1: mov  eax, [ebx]      ; slow load (cache miss)
+2: add  eax, 1          ; true dependency on (1)
+3: mov  [esi], eax      ; true dependency on (2)
+
+; Chain B — logically independent work, but reuses EAX:
+4: mov  eax, [ecx]      ; fast load (cache hit!)
+5: add  eax, edx        ; depends on (4), NOT on (1)-(3)
+6: mov  [edi], eax      ; depends on (5)
+```
+
+* **On an in-order CPU (`z486`):** Instruction `1` misses cache and stalls the pipeline for many cycles. Even though `[ecx]` is sitting hot in the cache and the ALU is idle, instructions `4`–`6` cannot pass instruction `1`. Chain A and Chain B execute strictly back-to-back.
+* **Reordering alone isn't enough:** Even if the CPU tried to run instruction `4` early, `4` writes to `EAX`! Overwriting `EAX` before instruction `2` reads the old value corrupts Chain A, and having `1` finish after `4` would clobber Chain B's `EAX`. Neither is a real data dependency—they are **false dependencies** caused purely by reusing the register name `EAX`.
+* **How register renaming unlocks ILP:** As instructions pass through the **Register Alias Table (RAT)** in program order, the hardware quietly gives every write its own private physical storage slot in the **Reorder Buffer (ROB)**, turning the two chains into:
+
+```text
+1: ROB1 = load [ebx]    ; misses cache -> waits in Reservation Station
+2: ROB2 = ROB1 + 1      ; waits for ROB1
+3: store [esi], ROB2    ; waits for ROB2
+
+4: ROB4 = load [ecx]    ; fresh slot ROB4! Hits cache immediately
+5: ROB5 = ROB4 + edx    ; executes right away while (1) is still waiting!
+6: store [edi], ROB5    ; finishes early; waits to commit in order
+```
+
+With the false dependency on `EAX` gone, Chain B executes **in parallel** while Chain A is still waiting on memory—hiding latency and keeping multiple execution units busy at once. Crucially, the **ROB** still commits registers and releases stores to memory in strict program order (`1 → 2 → 3 → 4 → 5 → 6`), so if instruction `1` triggers a page fault (`#PF`), the CPU simply discards `ROB4`–`ROB6` as if Chain B never ran.
+
+### 3× Performance Jump from `z486` to `z86`
+
+That ability to look dozens of instructions ahead, rename away false hazards, and overlap slow memory or FPU work with independent math is what drives the `3×` per-MHz jump from `z486` to `z86`—and why an out-of-order core needs all that extra bookkeeping hardware:
+
+| Dimension | `z486` *(MiSTer)* | `z86` *(FULL profile)* |
 | :--- | :--- | :--- |
-| **Pipeline** | 5-stage in-order | 3-wide (`4-1-1`) OOO |
-| **Bookkeeping** | None |  `40`-ROB, `16`-RS, 5 ports, 3 WB |
-| **x87 FPU** | 53-bit x87 |  Full 80-bit (`86b` datapath) |
-| **Caches** | L1 only |  `16K/16K` L1 + `512K` URAM L2 |
-| **PC Footprint** | `21.9k` CPU ALMs | **`183.6k` PC LUTs** |
+| **Pipeline** | 5-stage in-order | 3-wide OOO (`4-1-1` decode) |
+| **Bookkeeping** | None | `40`-ROB, `16`-RS, 5 ports, 3 WB |
+| **x87 FPU** | 53-bit x87 | Full 80-bit (`86b` datapath) |
+| **Caches** | L1 only | `16K/16K` L1 + `512K` URAM L2 |
+| **Footprint\*** | `21.9k` CPU ALMs | **`183.6k` PC LUTs** |
 | **Per-MHz IPC** | `0.33 DMIPS/MHz` | **`1.03 DMIPS/MHz`** |
 | **DOOM / Quake** | `31.3` / `6.8 FPS` | **`84.8` / `35.2 FPS`** *(150 MHz)* |
+
+*\*Cyclone V uses 8-input ALMs (`~1.5–2×` Xilinx 6-LUTs); `z86`'s `183.6k` LUTs include `~16.2k` LUTs of PC peripherals (`167.4k` CPU+L2 alone).*
 
 And x86 heaps extra complexity onto out-of-order execution compared with textbook RISC:
 
 1. **Variable-length instructions (`1–15` bytes)** that cross 16-byte fetch boundaries and require parallel length decoding before steering.
-2. **Partial-register aliasing (`AL`/`AH`/`AX`/`EAX`) and split `EFLAGS` (`CF` vs. `OSZAP`)**—naive renaming stalls constantly on partial updates.
+2. **Partial-register updates (`AL`/`AH`/`AX`/`EAX`) and split `EFLAGS`** (where instructions like shifts or `INC` modify only a subset of condition flags)—naive renaming stalls constantly on partial writes.
 3. **An 8-deep x87 register stack (`ST(0)`–`ST(7)`)** where `FXCH` swaps stack pointers rather than moving 80-bit data.
-4. **Complex CISC instructions, split stores (`STA`/`STD`), and Self-Modifying Code (SMC)** that must remain strictly precise when a page fault (`#PF`) or hardware interrupt hits mid-stream.
+4. **Complex CISC instructions, split stores, and Self-Modifying Code (SMC)** that must remain strictly precise when a page fault (`#PF`) or hardware interrupt hits mid-stream.
 
 ---
 
 ## 2. How Does x86 Out-of-Order Execution Work?
 
-If you want the full stage-by-stage breakdown of the P6 pipeline, I have written up the detailed pipeline overview on the wiki at [P6 Pipelines](https://nand2mario.github.io/wiki/p6/pipelines/). Alongside Shen & Lipasti Chapter 7 and Intel's P6 patents, **Martin Hinner's [P6 Microcode Wiki](https://martin.hinner.info/p6microcode/wiki/)** is also an extraordinary resource documenting many of the concrete mechanisms and internal data structures (micro-op encodings, register aliases, `MAR` macros, and sequencer flows).
+If you want the full stage-by-stage breakdown of the P6 pipeline, I have written up a detailed pipeline overview on the wiki at [P6 Pipelines](https://nand2mario.github.io/wiki/p6/pipelines/). Alongside Shen & Lipasti Chapter 7 and Intel's P6 patents, **Martin Hinner's [P6 Microcode Wiki](https://martin.hinner.info/p6microcode/wiki/)** is also an extraordinary resource documenting many of the concrete mechanisms and internal data structures (micro-op encodings, register aliases, `MAR` macros, and sequencer flows).
 
-At a high level, `z86` follows the same three-pipeline split—turning variable-length x86 instructions into fixed-format internal micro-ops (`µop`s) so the out-of-order engine never has to see CISC encoding quirks:
+At a high level, `z86` follows the same three-pipeline architecture—turning variable-length x86 instructions into fixed-format internal micro-ops (`µop`s) so the out-of-order engine never has to see CISC encoding quirks:
 
 <figure style="width: 100%; max-width: 960px; margin: 24px auto 28px;">
 <img src="z86_microarch.svg" alt="z86 superscalar out-of-order microarchitecture diagram" style="width: 100%; height: auto; background: #ffffff; padding: 12px; border: 1px solid #e2e8f0; border-radius: 8px;">
-<figcaption style="text-align: center;"><code>z86</code> (<code>Z86_PROFILE_FULL</code>) microarchitecture: <code>4-1-1</code> parallel decode, 3-wide rename/retire, <code>40</code>-entry ROB, <code>16</code>-entry 5-port RS, <code>16</code>-LB / <code>12</code>-SB MOB, <code>86</code>-bit x87 FPU, and <code>512 KiB</code> URAM L2.</figcaption>
+<figcaption style="text-align: center;"><code>z86</code> (<code>Z86_PROFILE_FULL</code>) microarchitecture</figcaption>
 </figure>
 
-1. **In-Order Front End:** Fetches 16-byte blocks from the L1 I-cache into a 3-half `48B` instruction stream buffer, computes instruction lengths in parallel (`16B/clk`), and feeds a **`4-1-1` decoder** (`D0` handles complex instructions up to 4 `µop`s or hands off to the Microcode Sequencer `MSROM`; `D1` and `D2` handle single-`µop` instructions in parallel).
-2. **Rename, Allocate & Out-of-Order Core:** Up to **3 `µop`s/cycle** pass through the integer **RAT** and floating-point **fRAT**, receive a **Reorder Buffer (`ROB`)** slot as their physical destination (`PDst`), and enter the **Reservation Station (`RS`)** alongside load/store buffer slots in the **Memory Order Buffer (`MOB`)**. Ready `µop`s dispatch out of order across **5 execution ports (`P0–P4`)**—with stores split into Store-Address (`P3`) and Store-Data (`P4`)—and broadcast results back over 3 writeback buses.
-3. **In-Order Retirement:** The retirement unit scans the oldest 3 ROB entries in program order, copies committed results into the Retirement Register File (`RRF`), checks for faults or branch mispredictions (rolling back speculative state cleanly), and promotes committed stores into **senior stores** that drain to the L1D/L2 cache hierarchy.
+1. **In-Order Front End:** Fetches 16-byte blocks from the L1 instruction cache into a 48-byte stream buffer, finds instruction boundaries in parallel, and feeds a **`4-1-1` decoder**—one complex decoder (`D0`, emitting up to 4 `µop`s or handing off to the microcode ROM) alongside two simple 1-`µop` decoders (`D1` and `D2`).
+2. **Rename, Allocate & Out-of-Order Core:** Up to **3 `µop`s per cycle** pass through the integer and floating-point Register Alias Tables (**RAT** / **fRAT**), receive a **Reorder Buffer (`ROB`)** slot, and enter the **Reservation Station (`RS`)** alongside load/store queues in the **Memory Order Buffer (`MOB`)**. Ready `µop`s dispatch out of order across **5 execution ports**—with stores split into separate address and data ports—and broadcast results back over 3 writeback buses.
+3. **In-Order Retirement:** The retirement unit scans the oldest 3 ROB entries in program order, copies committed results into the Retirement Register File (`RRF`), checks for faults or branch mispredictions (rolling back speculative state cleanly), and releases committed stores (**senior stores**) to the L1D/L2 cache hierarchy.
 
 Again, the core is fully [open source](https://github.com/nand2mario/z86), so anyone interested in the details is encouraged to read the RTL directly. For readability, many source files are annotated with the relevant US patent numbers, Shen & Lipasti section references, and pipeline stage numbers (such as `31`, `92`, etc.)—though out-of-order hardware is still inherently messy.
 
@@ -77,11 +117,11 @@ Again, the core is fully [open source](https://github.com/nand2mario/z86), so an
 
 While inspired by P6's structure, `z86` also exploits modern FPGA silicon primitives where they pay off:
 
-* **BRAM-backed branch prediction:** Instead of P6's 512-entry BTB, `z86` uses a **`2,048`-entry 4-way BRAM BTB**, an **`8,192`-entry BRAM Gshare/Tournament predictor** with checkpointed 11-bit global history, an 8-entry loop predictor, and a 16-entry return stack—costing almost no logic LUTs.
-* **Zero-upper partial-register elision:** Tracking known-zero upper bytes in the RAT (`spec_hi*_zero`) plus partial-register ALU/load merge eliminates almost all x86 partial-register stalls without complex merge `µop`s.
-* **DSP Prescaled Radix-128 `FDIV`:** Using three FPGA DSP blocks to retire **7 quotient bits per clock** completes 64-bit `FDIV` in `13`–`14.5` cycles (`2.6×` faster than a real Pentium Pro!), paired with Radix-4 `FSQRT` and Radix-16 integer `DIV` (`3.3×` faster).
-* **URAM L2 Cache:** A **`512 KiB` 4-way URAM288 L2 cache** with 4 MSHRs and an 8-entry stride prefetcher costs only **`3,802` LUTs**.
-* **100% clean-room open-source microcode (`microcode/`):** Unified `@inst` (fast decode) and `[MS]` (microcode sequencer) symbolic assembly across 12 `.asm` files (`1,526` triads) plus a Python Remez/Chebyshev floating point ROM (`FPROM`) generator achieving **`< 0.75 ULP`** accuracy across all 8 IA-32 x87 transcendentals.
+* **BRAM-backed branch prediction:** Instead of P6's 512-entry Branch Target Buffer (BTB), `z86` uses a **`2,048`-entry 4-way BRAM BTB**, an **`8,192`-entry BRAM Gshare/Tournament predictor** with checkpointed 11-bit global history, an 8-entry loop predictor, and a 16-entry return stack—costing almost no logic LUTs.
+* **Eliminating partial-register stalls:** By tracking when the upper bytes of a register are known to be zero and merging partial writes directly in the ALU and load paths, `z86` avoids most x86 partial-register stalls without emitting extra merge `µop`s.
+* **DSP-accelerated division:** Using three FPGA DSP blocks to retire **7 quotient bits per clock** completes a 64-bit floating-point divide (`FDIV`) in `13`–`14.5` cycles (`2.6×` faster than a real Pentium Pro), alongside faster square root (`FSQRT`) and integer divide (`DIV`, `3.3×` faster).
+* **URAM L2 Cache:** A **`512 KiB` 4-way L2 cache** built out of UltraScale+ UltraRAM (with 4 outstanding miss buffers and a hardware stride prefetcher) costs only **`3,802` LUTs**.
+* **100% clean-room open-source microcode:** Written from scratch in a unified symbolic microcode assembly (`1,526` three-`µop` lines across 12 `.asm` files), paired with a Python-generated polynomial floating-point ROM (`FPROM`) achieving **`< 0.75 ULP`** (units in the last place) accuracy across all 8 IA-32 x87 transcendentals.
 
 ---
 
@@ -91,9 +131,12 @@ One key decision was pausing RTL work for three weeks in October to build a fast
 
 Because IA-32's full system architecture—Protected Mode descriptor checks, call/task/interrupt gates, Virtual-8086 mode, paging, and x87—has thousands of semantic rules. Trying to implement and debug all of those directly inside a 3-wide speculative core was simply too inefficient. `p6.c` was created to separate those two problems. It executed the exact same micro-op ISA sequentially, with no OOO machinery (`RAT`, `RS`, `ROB`, speculative fetch, or caches), and validated every micro-op strictly by opcode, fields, aliases, and explicit processor state.
 
-TODO: add p6.c screenshot running doom
+<figure style="width: 100%; max-width: 640px; margin: 24px auto 28px;">
+<img src="p6c_doom.png" alt="DOOM running in the sequential p6.c micro-op C simulator" style="width: 100%; height: auto; border: 1px solid #e2e8f0; border-radius: 6px;">
+<figcaption style="text-align: center;">DOOM running inside the sequential <code>p6.c</code> micro-op C simulator—verifying Protected Mode, DOS/4GW, and the full micro-op ISA before writing the out-of-order SystemVerilog.</figcaption>
+</figure>
 
-By early November, `p6.c` booted MS-DOS and started **DOOM** in SDL—proving the micro-op architecture end-to-end before returning to Protected Mode Verilog work. With the micro-op semantics proven, the full out-of-order machine—including Protected Mode, VM86, Paging, and the 86-bit x87 FPU—came together and was debugged in SystemVerilog within a month.
+By early November, `p6.c` booted MS-DOS and started **DOOM** in SDL—proving the micro-op architecture end-to-end before returning to Verilog. With the micro-op semantics proven, the full out-of-order machine—including Protected Mode, Virtual-8086 mode, paging, and the 86-bit x87 FPU—came together in SystemVerilog within a month.
 
 ---
 
@@ -103,9 +146,9 @@ The vintage **Dell OptiPlex GXpro** (Pentium Pro stepping `0619`) that arrived i
 
 ### 4.1 Pinpointing Subtle IA-32 & µop Semantics on Real Silicon
 
-Even the official Intel manuals leave grey areas around fault priorities, reserved control/debug register masks (`DR6`, `DR7`, `LMSW`, `CR4`), x87 masked-exception publication, `LOCK` read-modify-write `#PF` error codes (`W=1`), and narrow shift/rotate flag behavior. Early on, I wrote a lightweight DOS serial monitor (`P6MON.COM`) for the GXpro—paired with a USB relay on its reset header—so we could upload and execute targeted assembly micro-tests directly on real Pentium Pro silicon over RS-232 in real time.
+Even the official Intel manuals leave grey areas around fault priorities, reserved control and debug register bits, how x87 masked exceptions update status flags, whether a locked read-modify-write page fault sets the write bit, and obscure shift/rotate flag behavior. Early on, I wrote a lightweight DOS serial monitor (`P6MON.COM`) for the GXpro—paired with a USB relay on its reset header—so we could upload and execute targeted assembly micro-tests directly on real Pentium Pro silicon over RS-232 in real time.
 
-`p6mon` takes over the machine with private IDTs and a dedicated 64 KiB test arena, letting the host Python client configure **Real Mode, Protected Mode (`CPL0` or `CPL3`, independent 16/32-bit `CS.D`/`SS.B`), Virtual-8086 mode, optional 4 KiB paging (`map-page`), and custom GDT descriptors (`descriptor`)** before running any flat NASM snippet to `INT 0x60` (or capturing the exact hardware exception frame). A typical probe takes less than a second end-to-end:
+`p6mon` takes over the machine with private IDTs and a dedicated 64 KiB test arena, letting the host Python client configure **Real Mode, Protected Mode (ring 0 or ring 3, with independent 16/32-bit code and stack sizes), Virtual-8086 mode, 4 KiB paging, and custom GDT descriptors** before running any flat assembly snippet until `INT 0x60` (or capturing the exact hardware exception frame). A typical probe takes less than a second end-to-end:
 
 ```nasm
 ; probe.asm — test a protected-mode instruction sequence and return via INT 60h
@@ -131,14 +174,17 @@ $ python3 client.py run probe.bin --mode pm32 --ss32 --paging --eax 0x12345678 -
 }
 ```
 
-The other key job of `p6mon` was **clarifying and discovering P6 `µop` semantics directly on hardware**. Building on the community's microcode tooling (`utools` by Rudolf Marek) and P6 `µop` documentation by Martin Hinner and Peter Bosch, we could upload small, reviewed microcode test patches on the GXpro and invoke them via a custom `CPUID` leaf. Instead of guessing how an unknown `µop` works, we could isolate a single micro-op or control field, sweep its inputs over RS-232, and read back exact hardware outputs—resolving questions such as operand- and address-size alias rules, privilege, `CRBUS` and `PSELECT` predicates, x87 packet transport and rounding controls, fault behavior, and many more.
+Here the live Pentium Pro reports `eax = 305419897` (`0x12345679`) and `cr0 = 2147483665` (`0x80000011`, Protected Mode + Paging enabled) after trapping back cleanly on `INT 0x60` (`vector 96`).
+
+The other key job of `p6mon` was **clarifying and discovering P6 `µop` semantics directly on hardware**. Building on the community's microcode tooling (`utools` by Rudolf Marek) and P6 `µop` documentation by Martin Hinner and Peter Bosch, we could upload small, reviewed microcode test patches on the GXpro and invoke them via a custom `CPUID` leaf. Instead of guessing how an unknown `µop` works, we could isolate a single micro-op or control field, sweep its inputs over RS-232, and read back exact hardware outputs—resolving questions such as operand- and address-size aliasing, privilege checks, internal control-bus (`CRBUS`) and conditional-select (`PSELECT`) behavior, x87 rounding controls, and fault priorities.
 
 Edge cases we pinned down on the GXpro went straight into our regression suites—first validating `p6.c`, and later validating `z86`'s RTL and clean-room open microcode.
 
 ### 4.2 Timing Data & Hardware PMU Tuning
-The other payoff was **performance profiling**. Having a real Pentium Pro on the desk let us measure exact instruction latencies (`p6_timing` kernels) and per-MHz DOS benchmark baselines (DOOM, Quake, 3DBench, PC Player, Chris's 3D) on real hardware.
 
-When `z86` first booted Quake on ZCU104, it was only running at **`~65%` of the GXpro's per-MHz speed** (`11.4`–`13.5 FPS` at `79 MHz`). Performance counters revealed that the backend was starving because **`IDQ_EMPTY` was `34%–42%` of all cycles!** Targeted optimizations to the Instruction Stream Buffer, RAT, and L1D cache lifted Quake performance by `40%` to `18.9 FPS` at `79 MHz`, matching or beating the real Dell GXpro **per MHz across all 7 DOS benchmarks**.
+The other payoff was **performance profiling**. Having a real Pentium Pro on the desk let us measure exact instruction latencies via micro-benchmark kernels and collect per-MHz DOS benchmark baselines (DOOM, Quake, 3DBench, PC Player, Chris's 3D) on real hardware.
+
+When `z86` first booted Quake on ZCU104, it was only running at **`~65%` of the GXpro's per-MHz speed** (`11.4`–`13.5 FPS` at `79 MHz`). Hardware performance counters revealed that the execution backend was actually starving—the **Instruction Decode Queue was empty (`IDQ_EMPTY`) for `34%–42%` of all cycles!** Targeted optimizations to the instruction stream buffer, RAT, and L1D cache lifted Quake performance by `40%` to `18.9 FPS` at `79 MHz`, matching or beating the GXpro **per MHz across all 7 DOS benchmarks**.
 
 ---
 
@@ -146,34 +192,34 @@ When `z86` first booted Quake on ZCU104, it was only running at **`~65%` of the 
 
 Just like `z386` and `z486`, the RTL was brought up incrementally along the natural x86 complexity ladder:
 
-1. **Real Mode:** Starting from a tiny Python clocked model (`Sept 11–13`), the first SystemVerilog OOO core booted MS-DOS `COMMAND.COM` in Verilator on **Sept 19** and booted live on the **Kria KV260** on **Oct 7** (`78.95 MHz`, running DOS, 3DBench, SysInfo, and Landmark), followed immediately by VIPT L1 and non-blocking L2 caches (`Oct 8`).
-2. **Protected Mode, Segmentation, Events, Gates & Task Switching:** 16-entry segment descriptor cache, `CS.D`/`SS.B` 32-bit execution, privilege levels (`CPL 0–3`), IDT delivery, ring stack switches, call gates, TSS hardware task switching, and `DR0`–`DR7` debug registers.
-3. **Virtual-8086 Mode:** `CR4.VME`/`PVI`, TSS I/O permission bitmaps—unlocking DOS extenders (`DOS/4GW`) and **32-bit DOOM**.
-4. **IA-32 Paging & Self-Modifying Code:** `64`-entry + `8`-PSE `ITLB` and `DTLB`, `1,024`-entry `L2 TLB`, hardware Page Miss Handler (`PMH`, 4 KiB & 4 MiB PSE, `PGE`, `CR0.WP`), split-page unaligned MOB accesses, `INVLPG`, and P6-style SMC snooping—closing `100 MHz` on ZCU104 (`173.9k` LUTs) with live DOOM sign-off.
-5. **Complete 86-bit x87 FPU:** All 140 forms, `fRAT` stack renaming, 80-bit/BCD memory transfers, `FSAVE`/`FRSTOR`, transcendentals, and transparent numeric assists.
-6. **Clean-Room Open Microcode:** The `z86` microcode is written from scratch, implementing all IA-32 + x87 instructions and routines in clean-room Apache-2.0 custom assembly (`1,526` triads) + `< 0.75 ULP` Remez `FPROM`.
+1. **Real Mode:** Starting from a tiny clocked Python model (`Sept 11–13`), the first SystemVerilog out-of-order core booted MS-DOS `COMMAND.COM` in Verilator on **Sept 19** and ran live on the **Kria KV260** on **Oct 7** (`78.95 MHz`, running DOS, 3DBench, SysInfo, and Landmark), followed immediately by L1 and non-blocking L2 caches (`Oct 8`).
+2. **Protected Mode, Segmentation & Task Switching:** Full 32-bit execution with a cached segment descriptor table, privilege rings (`CPL 0–3`), interrupt and call gates, ring stack switches, hardware task switching via the TSS, and x86 debug registers (`DR0`–`DR7`).
+3. **Virtual-8086 Mode:** Running 16-bit real-mode code safely inside a 32-bit protected-mode OS—including virtual mode extensions and TSS I/O permission bitmaps—which unlocked DOS extenders (`DOS/4GW`), `EMM386`, and **32-bit DOOM**.
+4. **IA-32 Paging & Self-Modifying Code:** Virtual memory required instruction and data TLBs backed by a 1,024-entry L2 TLB and a hardware page-table walker supporting both 4 KiB and 4 MiB pages (which Windows NT and Linux rely on). On an out-of-order core, the real challenge is keeping faults precise—handling unaligned loads and stores that cross a page boundary, honoring TLB invalidations (`INVLPG`), and flushing the pipeline whenever a store overwrites nearby code.
+5. **Complete 86-bit x87 FPU:** All 140 x87 instruction forms, hardware stack renaming for zero-cycle `FXCH`, 80-bit and BCD memory formats, full FPU state save/restore (`FSAVE`/`FRSTOR` for OS context switches), transcendentals, and transparent microcode assists for rare numeric edge cases.
+6. **Clean-Room Open Microcode:** Finally, we rewrote the entire IA-32 and x87 microcode from scratch in clean-room Apache-2.0 symbolic assembly (`1,526` three-`µop` lines) paired with our `< 0.75 ULP` Remez floating-point ROM—matching or beating our earlier benchmark speed.
+
+Because ZCU104 is an expensive development board, we also parameterized decode, issue, queue, and cache widths at compile time so the exact same RTL and microcode scale down to the **$250 Kria KV260** (`Z86_PROFILE_LITE`: 1-decode/2-issue out-of-order, `8K/8K` L1, `256K` L2, `94.5k` LUTs—keeping the full 80-bit x87 FPU).
 
 ---
 
 ## 6. Verification: Lockstep Co-Simulation, Portable Snapshots, and a Hardware Debugger
 
-In addition to directed unit tests and single-step instruction suites like in `z386` and `z486`, two techniques became vital in verifying `z86` across the finish line: **lockstep co-simulation** and **live on-chip hardware debugging**.
+In addition to directed unit tests and single-step instruction suites like in `z386` and `z486`, two techniques became vital in getting `z86` across the finish line: **lockstep co-simulation** and **live on-chip hardware debugging**.
 
 ### 6.1 Full-System Lockstep `--cosim` Against 86Box
 
-In the late stage of developing `z486`, I added full-system lockstep co-simulation (`--cosim`) against **86Box's CPU core**. For `z86`, it became our main workhorse for hunting down subtle ISA, paging, and OS bugs. Because there is surprisingly little practical documentation online about how to build lockstep co-simulation for debugging CPUs, I wrote up the general technique and snapshot architecture on a wiki page: **[Lockstep Co-Simulation for Debugging CPUs](/wiki/cosim/)**.
+Late in `z486`'s development, I added full-system lockstep co-simulation (`--cosim`) against **86Box's CPU core**. For `z86`, it became our main workhorse for hunting down subtle ISA, paging, and OS bugs. The harness lives in the `z86_pc` repository: instead of chasing a crash millions of cycles after the actual mistake, it runs the RTL CPU in lockstep with 86Box and halts on the exact first instruction that diverges. Because there is surprisingly little practical documentation online about how to build this for a full system, I wrote up the general technique and portable snapshot mechanism on a wiki page: **[Lockstep Co-Simulation for Debugging CPUs](/wiki/cosim/)**.
 
-The co-simulation harness lives in the `z86_pc` repository. The general idea is simple: CPU bugs are hard to track down because the crash site is often millions of cycles later than the actual mistake. Instead of chasing the crash, we check CPU state directly by running the RTL CPU in lockstep with a known-good reference—here, the 86Box emulator. The wiki page covers the full architecture and portable snapshot mechanism.
-
-Every divergence is triaged against the Intel IA-32 SDMs and live Pentium Pro behavior into three buckets: a real `z86` RTL/microcode bug, a real 86Box emulator bug (patched cleanly in `sim/cosim_patch.py`—we actually caught missing `CMOV` read-before-select faults, `CMPXCHG` mismatch writebacks, `LAR`/`LSL` descriptor rules, and P6 `DR6`/`DR7`/`LMSW` masks in 86Box), or an architecturally undefined/P6-specific bit.
+Every divergence is triaged against the Intel IA-32 manuals and live Pentium Pro behavior into three buckets: a real `z86` RTL/microcode bug, a real 86Box emulator bug (patched cleanly in `sim/cosim_patch.py`—we actually caught missing `CMOV` read-before-select faults, `CMPXCHG` mismatch writebacks, `LAR`/`LSL` descriptor rules, and P6 `DR6`/`DR7`/`LMSW` masks in 86Box), or an architecturally undefined/P6-specific bit.
 
 ### 6.2 Adding the Hardware Debugger
 
 As good as `--cosim` is, **Verilator runs at tens of kHz**—more than a thousand times slower than a `100–150 MHz` FPGA. When we moved on to **32-bit `i686` Linux 6.18**, **Windows 98 SE**, and **Windows NT 4.0 Workstation**, we ran into bugs that only manifested 30–60 seconds into a live boot on 64–128 MiB of RAM, or under live IRQ/VGA timing. Waiting hours in Verilator to reach them was painful.
 
-So late in the project, I finally built a lightweight on-chip hardware debugger (**`z86-dbg`**, `~470 LUTs`, `1 BRAM36`—just `0.2%` of the ZCU104). **In hindsight, I should have added it on day one.**
+Late in the project, I built a lightweight on-chip hardware debugger (**`z86-dbg`**, `~470 LUTs`, `1 BRAM36`—just `0.2%` of the ZCU104). **In hindsight, I should have added it on day one.**
 
-The debugger uses Xilinx UltraScale+'s dedicated **`BUFGCE` (`CE_TYPE="SYNC"`)** primitive to gate `clk_cpu` glitch-free right at the clock root—zero logic overhead on any CPU critical path. Before dropping `BUFGCE.CE`, a small AXI4 quiesce shim drains any in-flight DRAM bursts so the ZynqMP interconnect never wedges, while `z86_hw_debug` and the AXI-Lite control registers stay on the always-running `aclk` so the Linux host remains completely responsive while the entire x86 PC is frozen in time.
+The debugger uses Xilinx UltraScale+'s dedicated **`BUFGCE`** global clock-gate primitive to freeze the CPU clock glitch-free right at the root—adding zero logic to any CPU critical path. Before stopping the clock, a small AXI4 shim drains any in-flight DRAM bursts so the ZynqMP memory bus never wedges, while the debugger's control registers stay on an always-running clock so the Linux host remains completely responsive while the entire x86 PC is frozen in time.
 
 From the ZCU104 Linux shell, you get instant live inspection:
 
@@ -186,6 +232,8 @@ z86-dbg stepi                        # single-step 1 retired macro-instruction
 z86-dbg bp 0 0008:fe546654           # hardware CS:EIP breakpoint
 z86-dbg watchdog 50000000 ign_hlt    # auto-freeze on pipeline deadlock
 ```
+
+It paid off immediately during Windows NT 4.0 bring-up, catching a live `VGA.DLL` fetch/BTB deadlock on silicon in two minutes—a bug that would have taken hours just to reach in Verilator.
 
 ---
 
@@ -200,7 +248,7 @@ All FPGA numbers below are measured on **ZCU104** (`Z86_PROFILE_FULL`) and **Kri
 | **ZCU104 (`XCZU7EV`)** | `Z86_PROFILE_FULL` | **`183,627` (`79.7%`)** | `62,071` | `125.0 / 312` | `24 / 96` | `23` | **`108.1 MHz`** |
 | **Kria KV260 (`XCK26`)** | `Z86_PROFILE_LITE` | **`94,513` (`80.7%`)** | `46,209` | `109.0 / 144` | `16 / 64` | `20` | **`111.8 MHz`** |
 
-Both bitstreams also run stably at **`150 MHz`** at room temperature via `z86-run --clock 150`. Real-hardware DOS reference medians are from *Phil's Ultimate VGA Benchmark Database*; Linux benchmarks were compiled with GCC 14.3 (`-O2 -march=pentiumpro -mfpmath=387 -mno-mmx -mno-sse`) and executed live under 32-bit `i686` Linux `6.18.54-z86` (`128 MiB` RAM).
+While static timing closes `> 100 MHz` at worst-case slow-corner process, voltage, and temperature (`108.1` / `111.8 MHz`), both bitstreams run stably at **`150 MHz`** at room temperature via `z86-run --clock 150` (with a dynamic clock-rate register keeping the PIT, RTC, and Sound Blaster audio exact across frequencies). Real-hardware DOS reference medians are from *Phil's Ultimate VGA Benchmark Database*; Linux benchmarks were compiled with GCC 14.3 (`-O2 -march=pentiumpro -mfpmath=387 -mno-mmx -mno-sse`) and executed live under 32-bit `i686` Linux `6.18.54-z86` (`128 MiB` RAM).
 
 ### 7.2 Performance vs. Historical x86 CPUs & Linux
 
@@ -277,6 +325,6 @@ Both repositories are open source under the **Apache 2.0** license:
 * **CPU RTL & open-source microcode:** [`github.com/nand2mario/z86`](https://github.com/nand2mario/z86)
 * **Full PC SoC, Verilator/SDL2 simulator & FPGA bitstreams:** [`github.com/nand2mario/z86_pc`](https://github.com/nand2mario/z86_pc)
 * **Universal SD card image (`42 MiB`, boots both ZCU104 and Kria KV260):** [`z86_pc` Releases](https://github.com/nand2mario/z86_pc/releases)
-* **No FPGA?** Clone `z86_pc --recursive` and run `make sim DISK=your_disk.img` to boot interactively in Verilator + SDL2.
+* **No FPGA?** Clone `z86_pc` with `--recursive` and run `make sim DISK=your_disk.img` to boot interactively in Verilator + SDL2.
 
 Big thanks to the **86Box**, **ao486 / MiSTer**, and **x86 microcode research** communities (especially Martin Hinner, Rudolf Marek, and Peter Bosch) whose work and documentation made a project like this possible.
