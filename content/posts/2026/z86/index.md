@@ -192,12 +192,12 @@ When `z86` first booted Quake on ZCU104, it was only running at **`~65%` of the 
 
 Just like `z386` and `z486`, the RTL was brought up incrementally along the natural x86 complexity ladder:
 
-1. **Real Mode:** Starting from a tiny clocked Python model (`Sept 11–13`), the first SystemVerilog out-of-order core booted MS-DOS `COMMAND.COM` in Verilator on **Sept 19** and ran live on the **Kria KV260** on **Oct 7** (`78.95 MHz`, running DOS, 3DBench, SysInfo, and Landmark), followed immediately by L1 and non-blocking L2 caches (`Oct 8`).
+1. **Real Mode:** The first SystemVerilog out-of-order core booted MS-DOS `COMMAND.COM` in Verilator mid-September, running DOS, 3DBench, SysInfo, and Landmark.
 2. **Protected Mode, Segmentation & Task Switching:** Full 32-bit execution with a cached segment descriptor table, privilege rings (`CPL 0–3`), interrupt and call gates, ring stack switches, hardware task switching via the TSS, and x86 debug registers (`DR0`–`DR7`).
 3. **Virtual-8086 Mode:** Running 16-bit real-mode code safely inside a 32-bit protected-mode OS—including virtual mode extensions and TSS I/O permission bitmaps—which unlocked DOS extenders (`DOS/4GW`), `EMM386`, and **32-bit DOOM**.
 4. **IA-32 Paging & Self-Modifying Code:** Virtual memory required instruction and data TLBs backed by a 1,024-entry L2 TLB and a hardware page-table walker supporting both 4 KiB and 4 MiB pages (which Windows NT and Linux rely on). On an out-of-order core, the real challenge is keeping faults precise—handling unaligned loads and stores that cross a page boundary, honoring TLB invalidations (`INVLPG`), and flushing the pipeline whenever a store overwrites nearby code.
 5. **Complete 86-bit x87 FPU:** All 140 x87 instruction forms, hardware stack renaming for zero-cycle `FXCH`, 80-bit and BCD memory formats, full FPU state save/restore (`FSAVE`/`FRSTOR` for OS context switches), transcendentals, and transparent microcode assists for rare numeric edge cases.
-6. **Clean-Room Open Microcode:** Finally, we rewrote the entire IA-32 and x87 microcode from scratch in clean-room Apache-2.0 symbolic assembly (`1,526` three-`µop` lines) paired with our `< 0.75 ULP` Remez floating-point ROM—matching or beating our earlier benchmark speed.
+6. **Clean-Room Open Microcode:** During the process, we wrote the entire IA-32 and x87 microcode from scratch in clean-room symbolic assembly (`1,526` three-`µop` lines) paired with our `< 0.75 ULP` Remez floating-point ROM—matching or beating our earlier benchmark speed.
 
 Because ZCU104 is an expensive development board, we also parameterized decode, issue, queue, and cache widths at compile time so the exact same RTL and microcode scale down to the **$250 Kria KV260** (`Z86_PROFILE_LITE`: 1-decode/2-issue out-of-order, `8K/8K` L1, `256K` L2, `94.5k` LUTs—keeping the full 80-bit x87 FPU).
 
@@ -318,13 +318,10 @@ It is also interesting to place `z86` next to Linux-capable, hardware-FP open-so
 
 ---
 
-## Try It Yourself
+## Conclusion
 
-Both repositories are open source under the **Apache 2.0** license:
+Building `z86` was by far the most ambitious CPU project I have taken on, and a few lessons stood out above everything else: separate complex ISA semantics from speculative RTL early (`p6.c`), measure against real silicon rather than guessing (`p6mon` and hardware PMUs), and lean heavily on lockstep `--cosim` with portable snapshots.
 
-* **CPU RTL & open-source microcode:** [`github.com/nand2mario/z86`](https://github.com/nand2mario/z86)
-* **Full PC SoC, Verilator/SDL2 simulator & FPGA bitstreams:** [`github.com/nand2mario/z86_pc`](https://github.com/nand2mario/z86_pc)
-* **Universal SD card image (`42 MiB`, boots both ZCU104 and Kria KV260):** [`z86_pc` Releases](https://github.com/nand2mario/z86_pc/releases)
-* **No FPGA?** Clone `z86_pc` with `--recursive` and run `make sim DISK=your_disk.img` to boot interactively in Verilator + SDL2.
+Both [`z86`](https://github.com/nand2mario/z86) (CPU RTL and clean-room microcode) and [`z86_pc`](https://github.com/nand2mario/z86_pc) (full PC SoC, Verilator/SDL2 simulator, and FPGA builds) are open source under the **Apache 2.0** license. If you have a ZCU104 or Kria KV260, a single `42 MiB` universal SD card image is ready on the [`z86_pc` Releases](https://github.com/nand2mario/z86_pc/releases) page; without an FPGA, you can clone `z86_pc` with `--recursive` and run `make sim DISK=your_disk.img` to boot interactively on your desktop.
 
-Big thanks to the **86Box**, **ao486 / MiSTer**, and **x86 microcode research** communities (especially Martin Hinner, Rudolf Marek, and Peter Bosch) whose work and documentation made a project like this possible.
+Big thanks to the **86Box authors**, **z486_MiSTer testers**, and the **x86 microcode research community**—especially Martin Hinner, Rudolf Marek, and Peter Bosch—whose work and documentation made a project like this possible.
